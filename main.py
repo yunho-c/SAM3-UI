@@ -597,6 +597,7 @@ def manifest(state: AppState, stem: str) -> dict[str, Any]:
         "prompt_boxes_xyxy": state.last_prompt_boxes,
         "exports": {
             "id_png": f"{stem}_ids.png",
+            "preview_png": f"{stem}_preview.png",
             "metadata_json": f"{stem}_manifest.json",
             "cryptomatte_exr": f"{stem}_crypto.exr",
         },
@@ -614,9 +615,20 @@ def manifest(state: AppState, stem: str) -> dict[str, Any]:
     }
 
 
-def export_png_and_json(state: AppState, base_path: Path) -> tuple[Path, Path]:
+def color_preview_mask(state: AppState) -> Any:
+    np = state.np
+    preview = np.zeros((state.image_h, state.image_w, 4), dtype=np.uint8)
+    preview[..., 3] = 255
+    for inst in state.masks:
+        if inst.selected:
+            preview[np.asarray(inst.mask, dtype=bool), :3] = inst.color
+    return preview
+
+
+def export_png_and_json(state: AppState, base_path: Path) -> tuple[Path, Path, Path]:
     ids = combined_id_mask(state)
     png_path = base_path.with_name(f"{base_path.stem}_ids.png")
+    preview_path = base_path.with_name(f"{base_path.stem}_preview.png")
     json_path = base_path.with_name(f"{base_path.stem}_manifest.json")
 
     max_id = int(ids.max()) if ids.size else 0
@@ -627,8 +639,9 @@ def export_png_and_json(state: AppState, base_path: Path) -> tuple[Path, Path]:
         png_arr = ids.astype(state.np.int32)
         img = state.Image.fromarray(png_arr, mode="I")
     img.save(png_path)
+    state.Image.fromarray(color_preview_mask(state), mode="RGBA").save(preview_path)
     json_path.write_text(json.dumps(manifest(state, base_path.stem), indent=2), encoding="utf-8")
-    return png_path, json_path
+    return png_path, preview_path, json_path
 
 
 def cryptomatte_hash(name: str) -> float:
@@ -753,18 +766,22 @@ def export_all(state: AppState, path: str) -> None:
     if base_path.suffix:
         base_path = base_path.with_suffix("")
     try:
-        png_path, json_path = export_png_and_json(state, base_path)
+        png_path, preview_path, json_path = export_png_and_json(state, base_path)
         exr_path = export_exr(state, base_path)
     except Exception as exc:
         set_status(state, f"Export failed: {exc}")
         return
 
     if exr_path:
-        set_status(state, f"Saved {png_path.name}, {json_path.name}, and {exr_path.name}.")
+        set_status(
+            state,
+            f"Saved {png_path.name}, {preview_path.name}, {json_path.name}, and {exr_path.name}.",
+        )
     else:
         set_status(
             state,
-            f"Saved {png_path.name} and {json_path.name}. Install OpenEXR/Imath for EXR.",
+            f"Saved {png_path.name}, {preview_path.name}, and {json_path.name}. "
+            "Install OpenEXR/Imath for EXR.",
         )
 
 
