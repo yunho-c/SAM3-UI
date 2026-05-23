@@ -44,6 +44,8 @@ class AppState:
     image_w: int = 0
     image_h: int = 0
     masks: list[MaskInstance] = field(default_factory=list)
+    next_instance_id: int = 1
+    pending_new_mask: bool = False
     query: str = ""
     last_prompt_boxes: list[list[int]] = field(default_factory=list)
     fit_scale: float = 1.0
@@ -248,6 +250,16 @@ def refresh_texture(state: AppState) -> None:
     canvas[..., :3] = 28
     canvas[..., 3] = 255
     rgb = np.asarray(base.convert("RGB"), dtype=np.uint8)
+    if state.masks:
+        visible_union = np.zeros((state.image_h, state.image_w), dtype=bool)
+        for inst in state.masks:
+            if inst.selected:
+                visible_union |= np.asarray(inst.mask, dtype=bool)
+        visible_mask = state.Image.fromarray(visible_union.astype(np.uint8) * 255)
+        visible_mask = visible_mask.resize((fit_w, fit_h))
+        visible_mask_arr = np.asarray(visible_mask) > 127
+        rgb = rgb.copy()
+        rgb[~visible_mask_arr] = 0
     canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, :3] = rgb
 
     if state.masks:
@@ -286,27 +298,51 @@ def update_mask_table(state: AppState) -> None:
         dpg.add_text("ID", bullet=True)
         dpg.add_text("Label")
         dpg.add_text("Score")
-        dpg.add_text("Use")
+        dpg.add_text("Vis")
+        dpg.add_text("Del")
     for inst in state.masks:
         with dpg.group(horizontal=True, parent="mask_rows"):
             dpg.add_text(str(inst.instance_id))
             dpg.add_text(inst.label)
             dpg.add_text(f"{inst.score:.3f}")
-            dpg.add_checkbox(
-                default_value=inst.selected,
+            dpg.add_button(
+                label="Eye" if inst.selected else "Hide",
+                width=42,
                 user_data=inst.instance_id,
-                callback=lambda sender, app_data, user_data: set_mask_selected(
-                    state, user_data, bool(app_data)
+                callback=lambda sender, app_data, user_data: toggle_mask_visibility(
+                    state, user_data
                 ),
+            )
+            dpg.add_button(
+                label="Del",
+                width=34,
+                user_data=inst.instance_id,
+                callback=lambda sender, app_data, user_data: delete_mask(state, user_data),
             )
 
 
-def set_mask_selected(state: AppState, instance_id: int, selected: bool) -> None:
+def toggle_mask_visibility(state: AppState, instance_id: int) -> None:
     for inst in state.masks:
         if inst.instance_id == instance_id:
-            inst.selected = selected
+            inst.selected = not inst.selected
             break
+    update_mask_table(state)
     refresh_texture(state)
+
+
+def delete_mask(state: AppState, instance_id: int) -> None:
+    state.masks = [inst for inst in state.masks if inst.instance_id != instance_id]
+    update_mask_table(state)
+    refresh_texture(state)
+    set_status(state, f"Deleted mask {instance_id}.")
+
+
+def begin_new_mask(state: AppState) -> None:
+    if state.image is None:
+        set_status(state, "Open an image before creating a new mask.")
+        return
+    state.pending_new_mask = True
+    set_status(state, "New mask mode: enter a query or drag a prompt box.")
 
 
 def result_to_instances(state: AppState, result: dict[str, Any], label: str) -> list[MaskInstance]:
@@ -340,7 +376,8 @@ def result_to_instances(state: AppState, result: dict[str, Any], label: str) -> 
             candidate = labels[idx]
             if isinstance(candidate, str):
                 out_label = candidate
-        instance_id = len(instances) + 1
+        instance_id = state.next_instance_id
+        state.next_instance_id += 1
         instances.append(
             MaskInstance(
                 instance_id=instance_id,
@@ -359,13 +396,14 @@ def run_segmentation(
     text: str | None,
     boxes: list[list[int]] | None = None,
     labels: list[int] | None = None,
-) -> None:
+    append: bool = False,
+) -> bool:
     if state.image is None:
         set_status(state, "Open an image first.")
-        return
+        return False
     if state.model is None or state.processor is None:
         set_status(state, "Model is not loaded.")
-        return
+        return False
 
     set_status(state, "Running segmentation...")
 
@@ -399,14 +437,29 @@ def run_segmentation(
         )
     except Exception as exc:
         set_status(state, f"Segmentation failed: {exc}")
-        return
+        return False
 
     result = results[0] if isinstance(results, (list, tuple)) else results
     state.query = text or state.query
-    state.masks = result_to_instances(state, result, text or "box prompt")
+    if not append:
+        state.next_instance_id = 1
+    new_instances = result_to_instances(state, result, text or "box prompt")
+    if append:
+        state.masks.extend(new_instances)
+    else:
+        state.masks = new_instances
     update_mask_table(state)
     refresh_texture(state)
-    set_status(state, f"Found {len(state.masks)} mask(s).")
+    state.pending_new_mask = False
+    verb = "Added" if append else "Found"
+    set_status(state, f"{verb} {len(new_instances)} mask(s).")
+    return True
+
+
+def run_query_from_ui(state: AppState) -> None:
+    text = state.dpg.get_value("query_input").strip() or None
+    append = state.pending_new_mask
+    run_segmentation(state, text, append=append)
 
 
 def load_image(state: AppState, path: str) -> None:
@@ -425,6 +478,8 @@ def load_image(state: AppState, path: str) -> None:
     state.image_w, state.image_h = image.size
     state.image_np = state.np.asarray(image, dtype=state.np.uint8)
     state.masks = []
+    state.next_instance_id = 1
+    state.pending_new_mask = False
     state.query = ""
     state.last_prompt_boxes = []
     refresh_texture(state)
@@ -575,7 +630,7 @@ def on_mouse_release(state: AppState, app_data: Any) -> None:
     state.last_prompt_boxes = [box]
     text = state.dpg.get_value("query_input").strip() or None
     set_status(state, f"Running prompt box [{box[0]}, {box[1]}, {box[2]}, {box[3]}]...")
-    run_segmentation(state, text=text, boxes=[box], labels=[1])
+    run_segmentation(state, text=text, boxes=[box], labels=[1], append=state.pending_new_mask)
 
 
 def combined_id_mask(state: AppState) -> Any:
@@ -607,6 +662,7 @@ def manifest(state: AppState, stem: str) -> dict[str, Any]:
                 "label": inst.label,
                 "score": inst.score,
                 "selected": inst.selected,
+                "visible": inst.selected,
                 "color_rgb": list(inst.color),
                 "box_xyxy": inst.box,
             }
@@ -618,10 +674,11 @@ def manifest(state: AppState, stem: str) -> dict[str, Any]:
 def color_preview_mask(state: AppState) -> Any:
     np = state.np
     preview = np.zeros((state.image_h, state.image_w, 4), dtype=np.uint8)
-    preview[..., 3] = 255
     for inst in state.masks:
         if inst.selected:
-            preview[np.asarray(inst.mask, dtype=bool), :3] = inst.color
+            mask = np.asarray(inst.mask, dtype=bool)
+            preview[mask, :3] = inst.color
+            preview[mask, 3] = 255
     return preview
 
 
@@ -851,15 +908,22 @@ def build_ui(state: AppState) -> None:
                     hint="yellow school bus",
                     width=-1,
                     on_enter=True,
-                    callback=lambda sender=None, app_data=None, user_data=None: run_segmentation(
-                        state, dpg.get_value("query_input").strip() or None
+                    callback=lambda sender=None, app_data=None, user_data=None: run_query_from_ui(
+                        state
                     ),
                 )
                 dpg.add_button(
                     label="Run Query",
                     width=-1,
-                    callback=lambda sender=None, app_data=None, user_data=None: run_segmentation(
-                        state, dpg.get_value("query_input").strip() or None
+                    callback=lambda sender=None, app_data=None, user_data=None: run_query_from_ui(
+                        state
+                    ),
+                )
+                dpg.add_button(
+                    label="+ New Mask",
+                    width=-1,
+                    callback=lambda sender=None, app_data=None, user_data=None: begin_new_mask(
+                        state
                     ),
                 )
                 dpg.add_combo(
