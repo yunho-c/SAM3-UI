@@ -229,14 +229,12 @@ def fit_rect(image_w: int, image_h: int) -> tuple[int, int, int, int, float]:
     return fit_x, fit_y, fit_w, fit_h, scale
 
 
-def refresh_texture(state: AppState) -> None:
-    dpg = state.dpg
+def render_preview_canvas(state: AppState) -> Any:
     np = state.np
     if state.image is None:
         blank = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
         blank[..., 3] = 255
-        dpg.set_value("image_texture", texture_data_from_rgba(np, blank))
-        return
+        return blank
 
     fit_x, fit_y, fit_w, fit_h, scale = fit_rect(state.image_w, state.image_h)
     state.fit_x = fit_x
@@ -281,7 +279,12 @@ def refresh_texture(state: AppState) -> None:
             src * alpha_f + dst * (1.0 - alpha_f)
         ).astype(np.uint8)
 
-    dpg.set_value("image_texture", texture_data_from_rgba(np, canvas))
+    return canvas
+
+
+def refresh_texture(state: AppState) -> None:
+    canvas = render_preview_canvas(state)
+    state.dpg.set_value("image_texture", texture_data_from_rgba(state.np, canvas))
 
 
 def set_status(state: AppState, message: str) -> None:
@@ -842,6 +845,22 @@ def export_all(state: AppState, path: str) -> None:
         )
 
 
+def export_current_preview(state: AppState, path: str) -> None:
+    if state.image is None:
+        set_status(state, "Open an image before exporting the preview.")
+        return
+    output_path = Path(path)
+    if output_path.suffix.lower() != ".png":
+        output_path = output_path.with_suffix(".png")
+    try:
+        canvas = render_preview_canvas(state)
+        state.Image.fromarray(canvas, mode="RGBA").save(output_path)
+    except Exception as exc:
+        set_status(state, f"Preview export failed: {exc}")
+        return
+    set_status(state, f"Saved preview {output_path.name}.")
+
+
 def build_ui(state: AppState) -> None:
     dpg = state.dpg
     dpg.create_context()
@@ -867,6 +886,11 @@ def build_ui(state: AppState) -> None:
         if path:
             export_all(state, path)
 
+    def save_preview_callback(sender: Any, app_data: dict[str, Any]) -> None:
+        path = app_data.get("file_path_name")
+        if path:
+            export_current_preview(state, path)
+
     with dpg.file_dialog(
         directory_selector=False,
         show=False,
@@ -886,6 +910,17 @@ def build_ui(state: AppState) -> None:
         width=700,
         height=420,
         tag="save_dialog",
+    ):
+        dpg.add_file_extension(".png")
+        dpg.add_file_extension("")
+
+    with dpg.file_dialog(
+        directory_selector=False,
+        show=False,
+        callback=save_preview_callback,
+        width=700,
+        height=420,
+        tag="preview_save_dialog",
     ):
         dpg.add_file_extension(".png")
         dpg.add_file_extension("")
@@ -967,6 +1002,13 @@ def build_ui(state: AppState) -> None:
                     width=-1,
                     callback=lambda sender=None, app_data=None, user_data=None: dpg.show_item(
                         "save_dialog"
+                    ),
+                )
+                dpg.add_button(
+                    label="Export Preview",
+                    width=-1,
+                    callback=lambda sender=None, app_data=None, user_data=None: dpg.show_item(
+                        "preview_save_dialog"
                     ),
                 )
                 dpg.add_spacer(height=8)
