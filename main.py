@@ -376,7 +376,7 @@ def run_segmentation(
     if text:
         processor_kwargs["text"] = text
     if boxes:
-        processor_kwargs["input_boxes"] = boxes
+        processor_kwargs["input_boxes"] = [boxes]
         processor_kwargs["input_boxes_labels"] = [labels or [1] * len(boxes)]
 
     try:
