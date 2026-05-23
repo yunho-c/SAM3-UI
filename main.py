@@ -13,7 +13,7 @@ DEFAULT_MODEL = "facebook/sam3.1"
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 CANVAS_W = 960
 CANVAS_H = 680
-PROMPT_BOX_SIZE = 32
+MIN_PROMPT_BOX_PIXELS = 4
 
 
 @dataclass
@@ -54,6 +54,8 @@ class AppState:
     overlay_opacity: float = 0.45
     threshold: float = 0.5
     mask_threshold: float = 0.5
+    drag_start_xy: tuple[int, int] | None = None
+    drag_current_xy: tuple[int, int] | None = None
 
 
 def fail(message: str) -> None:
@@ -430,19 +432,25 @@ def load_image(state: AppState, path: str) -> None:
     set_status(state, f"Loaded {image_path.name} ({state.image_w}x{state.image_h}).")
 
 
-def canvas_to_image_xy(state: AppState) -> tuple[int, int] | None:
+def mouse_canvas_xy(state: AppState) -> tuple[float, float]:
     dpg = state.dpg
-    if state.image is None:
-        return None
     mouse_x, mouse_y = dpg.get_mouse_pos(local=False)
     item_x, item_y = dpg.get_item_rect_min("image_view")
-    canvas_x = mouse_x - item_x
-    canvas_y = mouse_y - item_y
+    return mouse_x - item_x, mouse_y - item_y
+
+
+def canvas_to_image_xy(state: AppState, clamp: bool = False) -> tuple[int, int] | None:
+    if state.image is None:
+        return None
+    canvas_x, canvas_y = mouse_canvas_xy(state)
     if not (
         state.fit_x <= canvas_x < state.fit_x + state.fit_w
         and state.fit_y <= canvas_y < state.fit_y + state.fit_h
     ):
-        return None
+        if not clamp:
+            return None
+        canvas_x = max(state.fit_x, min(state.fit_x + state.fit_w - 1, canvas_x))
+        canvas_y = max(state.fit_y, min(state.fit_y + state.fit_h - 1, canvas_y))
     image_x = int((canvas_x - state.fit_x) / state.fit_scale)
     image_y = int((canvas_y - state.fit_y) / state.fit_scale)
     image_x = max(0, min(state.image_w - 1, image_x))
@@ -463,12 +471,11 @@ def select_mask_at(state: AppState, image_x: int, image_y: int) -> None:
     set_status(state, f"Selected mask {winner.instance_id} at ({image_x}, {image_y}).")
 
 
-def box_around_point(state: AppState, image_x: int, image_y: int) -> list[int]:
-    half = PROMPT_BOX_SIZE // 2
-    x0 = max(0, image_x - half)
-    y0 = max(0, image_y - half)
-    x1 = min(state.image_w - 1, image_x + half)
-    y1 = min(state.image_h - 1, image_y + half)
+def box_from_points(start_xy: tuple[int, int], end_xy: tuple[int, int]) -> list[int]:
+    x0 = min(start_xy[0], end_xy[0])
+    y0 = min(start_xy[1], end_xy[1])
+    x1 = max(start_xy[0], end_xy[0])
+    y1 = max(start_xy[1], end_xy[1])
     return [x0, y0, x1, y1]
 
 
@@ -479,12 +486,96 @@ def on_canvas_click(state: AppState) -> None:
     mode = state.dpg.get_value("click_mode")
     image_x, image_y = xy
     if mode == "Prompt Box":
-        box = box_around_point(state, image_x, image_y)
-        state.last_prompt_boxes = [box]
-        text = state.dpg.get_value("query_input").strip() or None
-        run_segmentation(state, text=text, boxes=[box], labels=[1])
+        return
     else:
         select_mask_at(state, image_x, image_y)
+
+
+def image_xy_to_canvas_xy(state: AppState, image_xy: tuple[int, int]) -> tuple[float, float]:
+    return (
+        state.fit_x + image_xy[0] * state.fit_scale,
+        state.fit_y + image_xy[1] * state.fit_scale,
+    )
+
+
+def update_prompt_box_preview(state: AppState) -> None:
+    dpg = state.dpg
+    if not dpg.does_item_exist("image_view"):
+        return
+    if dpg.does_item_exist("prompt_box_preview"):
+        dpg.delete_item("prompt_box_preview")
+    if not state.drag_start_xy or not state.drag_current_xy:
+        return
+
+    x0, y0, x1, y1 = box_from_points(state.drag_start_xy, state.drag_current_xy)
+    pmin = image_xy_to_canvas_xy(state, (x0, y0))
+    pmax = image_xy_to_canvas_xy(state, (x1, y1))
+    dpg.draw_rectangle(
+        pmin,
+        pmax,
+        color=(255, 230, 64, 255),
+        fill=(255, 230, 64, 45),
+        thickness=2,
+        parent="image_view",
+        tag="prompt_box_preview",
+    )
+
+
+def clear_prompt_box_preview(state: AppState) -> None:
+    state.drag_start_xy = None
+    state.drag_current_xy = None
+    if state.dpg.does_item_exist("prompt_box_preview"):
+        state.dpg.delete_item("prompt_box_preview")
+
+
+def on_mouse_down(state: AppState, app_data: Any) -> None:
+    if state.image is None or state.dpg.get_value("click_mode") != "Prompt Box":
+        return
+    if state.drag_start_xy is not None:
+        return
+    button = app_data[0] if isinstance(app_data, (list, tuple)) else app_data
+    if button != state.dpg.mvMouseButton_Left:
+        return
+    xy = canvas_to_image_xy(state)
+    if xy is None:
+        return
+    state.drag_start_xy = xy
+    state.drag_current_xy = xy
+    update_prompt_box_preview(state)
+    set_status(state, f"Prompt box start: ({xy[0]}, {xy[1]}).")
+
+
+def on_mouse_drag(state: AppState, app_data: Any) -> None:
+    if state.drag_start_xy is None or state.dpg.get_value("click_mode") != "Prompt Box":
+        return
+    xy = canvas_to_image_xy(state, clamp=True)
+    if xy is None:
+        return
+    state.drag_current_xy = xy
+    update_prompt_box_preview(state)
+
+
+def on_mouse_release(state: AppState, app_data: Any) -> None:
+    if state.drag_start_xy is None or state.dpg.get_value("click_mode") != "Prompt Box":
+        return
+    button = app_data if not isinstance(app_data, (list, tuple)) else app_data[0]
+    if button != state.dpg.mvMouseButton_Left:
+        return
+    end_xy = canvas_to_image_xy(state, clamp=True)
+    if end_xy is None:
+        clear_prompt_box_preview(state)
+        return
+
+    box = box_from_points(state.drag_start_xy, end_xy)
+    clear_prompt_box_preview(state)
+    if box[2] - box[0] < MIN_PROMPT_BOX_PIXELS or box[3] - box[1] < MIN_PROMPT_BOX_PIXELS:
+        set_status(state, "Prompt box is too small; drag a larger box.")
+        return
+
+    state.last_prompt_boxes = [box]
+    text = state.dpg.get_value("query_input").strip() or None
+    set_status(state, f"Running prompt box [{box[0]}, {box[1]}, {box[2]}, {box[3]}]...")
+    run_segmentation(state, text=text, boxes=[box], labels=[1])
 
 
 def combined_id_mask(state: AppState) -> Any:
@@ -807,7 +898,8 @@ def build_ui(state: AppState) -> None:
                     dpg.add_text("No masks yet.")
 
             with dpg.child_window(width=-1, height=-1):
-                dpg.add_image("image_texture", tag="image_view", width=CANVAS_W, height=CANVAS_H)
+                with dpg.drawlist(width=CANVAS_W, height=CANVAS_H, tag="image_view"):
+                    dpg.draw_image("image_texture", [0, 0], [CANVAS_W, CANVAS_H])
                 with dpg.item_handler_registry(tag="image_click_handler"):
                     dpg.add_item_clicked_handler(
                         callback=lambda sender=None, app_data=None, user_data=None: on_canvas_click(
@@ -816,9 +908,29 @@ def build_ui(state: AppState) -> None:
                     )
                 dpg.bind_item_handler_registry("image_view", "image_click_handler")
 
+    with dpg.handler_registry(tag="mouse_drag_handlers"):
+        dpg.add_mouse_down_handler(
+            button=dpg.mvMouseButton_Left,
+            callback=lambda sender=None, app_data=None, user_data=None: on_mouse_down(
+                state, app_data
+            ),
+        )
+        dpg.add_mouse_drag_handler(
+            button=dpg.mvMouseButton_Left,
+            callback=lambda sender=None, app_data=None, user_data=None: on_mouse_drag(
+                state, app_data
+            ),
+        )
+        dpg.add_mouse_release_handler(
+            button=dpg.mvMouseButton_Left,
+            callback=lambda sender=None, app_data=None, user_data=None: on_mouse_release(
+                state, app_data
+            ),
+        )
+
     set_status(
         state,
-        "Open an image, enter a query, or switch click mode to Prompt Box and click the image.",
+        "Open an image, enter a query, or switch click mode to Prompt Box and drag a box.",
     )
     dpg.create_viewport(title="SAM3.1 Segmentation", width=1280, height=820)
     dpg.setup_dearpygui()
