@@ -78,6 +78,10 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "cuda", "mps", "cpu"),
         help="Inference device. Default: auto",
     )
+    parser.add_argument(
+        "--state",
+        help="Optional saved state manifest JSON to load after the UI starts.",
+    )
     return parser.parse_args()
 
 
@@ -490,6 +494,107 @@ def load_image(state: AppState, path: str) -> None:
     set_status(state, f"Loaded {image_path.name} ({state.image_w}x{state.image_h}).")
 
 
+def resolve_manifest_path(manifest_path: Path, value: str | None) -> Path | None:
+    if not value:
+        return None
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return manifest_path.parent / path
+
+
+def load_saved_state(state: AppState, manifest_path_str: str) -> None:
+    manifest_path = Path(manifest_path_str)
+    if not manifest_path.exists():
+        set_status(state, f"State manifest does not exist: {manifest_path}")
+        return
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        set_status(state, f"Could not read state manifest: {exc}")
+        return
+
+    exports = data.get("exports", {})
+    id_path = resolve_manifest_path(manifest_path, exports.get("id_png"))
+    if id_path is None or not id_path.exists():
+        set_status(state, f"Could not find ID mask PNG for {manifest_path.name}.")
+        return
+
+    source_path = resolve_manifest_path(manifest_path, data.get("source_image"))
+    if source_path is None or not source_path.exists():
+        set_status(state, f"Could not find source image from {manifest_path.name}.")
+        return
+
+    try:
+        image = state.Image.open(source_path).convert("RGB")
+        ids = state.np.asarray(state.Image.open(id_path))
+    except Exception as exc:
+        set_status(state, f"Could not load saved state images: {exc}")
+        return
+
+    image_w, image_h = image.size
+    if ids.shape[:2] != (image_h, image_w):
+        set_status(
+            state,
+            f"State size mismatch: ID mask is {ids.shape[1]}x{ids.shape[0]}, "
+            f"source image is {image_w}x{image_h}.",
+        )
+        return
+
+    restored_masks: list[MaskInstance] = []
+    missing_ids: list[int] = []
+    max_id = 0
+    for raw_inst in data.get("instances", []):
+        try:
+            instance_id = int(raw_inst.get("id"))
+        except Exception:
+            continue
+        max_id = max(max_id, instance_id)
+        mask = ids == instance_id
+        if not mask.any():
+            missing_ids.append(instance_id)
+            continue
+
+        raw_color = raw_inst.get("color_rgb")
+        if isinstance(raw_color, list) and len(raw_color) >= 3:
+            color = tuple(int(max(0, min(255, c))) for c in raw_color[:3])
+        else:
+            color = color_for_id(instance_id)
+
+        restored_masks.append(
+            MaskInstance(
+                instance_id=instance_id,
+                label=str(raw_inst.get("label") or "object"),
+                score=safe_float(raw_inst.get("score"), 1.0),
+                mask=mask,
+                box=raw_inst.get("box_xyxy"),
+                color=color,
+                selected=bool(raw_inst.get("visible", raw_inst.get("selected", True))),
+            )
+        )
+
+    state.image_path = source_path
+    state.image = image
+    state.image_w, state.image_h = image.size
+    state.image_np = state.np.asarray(image, dtype=state.np.uint8)
+    state.masks = restored_masks
+    state.next_instance_id = max(max_id + 1, 1)
+    state.pending_new_mask = False
+    state.query = str(data.get("query") or "")
+    state.last_prompt_boxes = data.get("prompt_boxes_xyxy") or []
+    if state.dpg.does_item_exist("query_input"):
+        state.dpg.set_value("query_input", state.query)
+    update_mask_table(state)
+    refresh_texture(state)
+
+    message = f"Loaded {len(restored_masks)} mask(s) from {manifest_path.name}."
+    if missing_ids:
+        missing = ", ".join(str(i) for i in missing_ids[:5])
+        message += f" Missing ID pixels for: {missing}."
+    set_status(state, message)
+
+
 def mouse_canvas_xy(state: AppState) -> tuple[float, float]:
     dpg = state.dpg
     mouse_x, mouse_y = dpg.get_mouse_pos(local=False)
@@ -636,11 +741,11 @@ def on_mouse_release(state: AppState, app_data: Any) -> None:
     run_segmentation(state, text=text, boxes=[box], labels=[1], append=state.pending_new_mask)
 
 
-def combined_id_mask(state: AppState) -> Any:
+def combined_id_mask(state: AppState, visible_only: bool = True) -> Any:
     np = state.np
     ids = np.zeros((state.image_h, state.image_w), dtype=np.uint32)
     for inst in state.masks:
-        if inst.selected:
+        if inst.selected or not visible_only:
             ids[np.asarray(inst.mask, dtype=bool)] = inst.instance_id
     return ids
 
@@ -686,7 +791,7 @@ def color_preview_mask(state: AppState) -> Any:
 
 
 def export_png_and_json(state: AppState, base_path: Path) -> tuple[Path, Path, Path]:
-    ids = combined_id_mask(state)
+    ids = combined_id_mask(state, visible_only=False)
     png_path = base_path.with_name(f"{base_path.stem}_ids.png")
     preview_path = base_path.with_name(f"{base_path.stem}_preview.png")
     json_path = base_path.with_name(f"{base_path.stem}_manifest.json")
@@ -769,7 +874,7 @@ def export_exr(state: AppState, base_path: Path) -> Path | None:
 
     np = state.np
     exr_path = base_path.with_name(f"{base_path.stem}_crypto.exr")
-    ids = combined_id_mask(state)
+    ids = combined_id_mask(state, visible_only=True)
     crypto_r = np.zeros((state.image_h, state.image_w), dtype=np.float32)
     crypto_g = np.zeros((state.image_h, state.image_w), dtype=np.float32)
     crypto_b = np.zeros((state.image_h, state.image_w), dtype=np.float32)
@@ -818,8 +923,8 @@ def export_all(state: AppState, path: str) -> None:
     if state.image is None:
         set_status(state, "Open an image before exporting.")
         return
-    if not any(inst.selected for inst in state.masks):
-        set_status(state, "No selected masks to export.")
+    if not state.masks:
+        set_status(state, "No masks to export.")
         return
 
     base_path = Path(path)
@@ -861,7 +966,7 @@ def export_current_preview(state: AppState, path: str) -> None:
     set_status(state, f"Saved preview {output_path.name}.")
 
 
-def build_ui(state: AppState) -> None:
+def build_ui(state: AppState, initial_state_path: str | None = None) -> None:
     dpg = state.dpg
     dpg.create_context()
 
@@ -880,6 +985,11 @@ def build_ui(state: AppState) -> None:
         path = app_data.get("file_path_name")
         if path:
             load_image(state, path)
+
+    def state_open_callback(sender: Any, app_data: dict[str, Any]) -> None:
+        path = app_data.get("file_path_name")
+        if path:
+            load_saved_state(state, path)
 
     def save_callback(sender: Any, app_data: dict[str, Any]) -> None:
         path = app_data.get("file_path_name")
@@ -901,6 +1011,17 @@ def build_ui(state: AppState) -> None:
     ):
         for ext in IMAGE_EXTENSIONS:
             dpg.add_file_extension(ext)
+        dpg.add_file_extension("")
+
+    with dpg.file_dialog(
+        directory_selector=False,
+        show=False,
+        callback=state_open_callback,
+        width=700,
+        height=420,
+        tag="state_open_dialog",
+    ):
+        dpg.add_file_extension(".json")
         dpg.add_file_extension("")
 
     with dpg.file_dialog(
@@ -934,6 +1055,13 @@ def build_ui(state: AppState) -> None:
                     width=-1,
                     callback=lambda sender=None, app_data=None, user_data=None: dpg.show_item(
                         "open_dialog"
+                    ),
+                )
+                dpg.add_button(
+                    label="Load State",
+                    width=-1,
+                    callback=lambda sender=None, app_data=None, user_data=None: dpg.show_item(
+                        "state_open_dialog"
                     ),
                 )
                 dpg.add_spacer(height=8)
@@ -1055,6 +1183,8 @@ def build_ui(state: AppState) -> None:
         state,
         "Open an image, enter a query, or switch click mode to Prompt Box and drag a box.",
     )
+    if initial_state_path:
+        load_saved_state(state, initial_state_path)
     dpg.create_viewport(title="SAM3.1 Segmentation", width=1280, height=820)
     dpg.setup_dearpygui()
     dpg.show_viewport()
@@ -1068,7 +1198,7 @@ def main() -> None:
     state = AppState(model_id=args.model, requested_device=args.device)
     lazy_import_runtime(state)
     load_backend(state)
-    build_ui(state)
+    build_ui(state, args.state)
 
 
 if __name__ == "__main__":
