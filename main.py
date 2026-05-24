@@ -55,6 +55,7 @@ class AppState:
     fit_w: int = CANVAS_W
     fit_h: int = CANVAS_H
     overlay_opacity: float = 0.45
+    show_mask_overlay: bool = True
     edge_feather: float = 0.0
     threshold: float = 0.5
     mask_threshold: float = 0.5
@@ -287,7 +288,7 @@ def render_preview_canvas(state: AppState) -> Any:
         ).astype(np.uint8)
     canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, :3] = rgb
 
-    if state.masks:
+    if state.masks and state.show_mask_overlay:
         selected_overlay = np.zeros((fit_h, fit_w, 4), dtype=np.uint8)
         for inst in state.masks:
             if not inst.selected:
@@ -612,10 +613,13 @@ def load_saved_state(state: AppState, manifest_path_str: str) -> None:
     state.query = str(data.get("query") or "")
     state.last_prompt_boxes = data.get("prompt_boxes_xyxy") or []
     state.edge_feather = safe_float(data.get("preview_feather_px"), state.edge_feather)
+    state.show_mask_overlay = bool(data.get("show_mask_overlay", state.show_mask_overlay))
     if state.dpg.does_item_exist("query_input"):
         state.dpg.set_value("query_input", state.query)
     if state.dpg.does_item_exist("feather_slider"):
         state.dpg.set_value("feather_slider", state.edge_feather)
+    if state.dpg.does_item_exist("show_overlay_checkbox"):
+        state.dpg.set_value("show_overlay_checkbox", state.show_mask_overlay)
     update_mask_table(state)
     refresh_texture(state)
 
@@ -790,6 +794,7 @@ def manifest(state: AppState, stem: str) -> dict[str, Any]:
         "image_size": {"width": state.image_w, "height": state.image_h},
         "prompt_boxes_xyxy": state.last_prompt_boxes,
         "preview_feather_px": state.edge_feather,
+        "show_mask_overlay": state.show_mask_overlay,
         "exports": {
             "id_png": f"{stem}_ids.png",
             "preview_png": f"{stem}_preview.png",
@@ -1156,6 +1161,15 @@ def build_ui(state: AppState, initial_state_path: str | None = None) -> None:
                     max_value=1.0,
                     callback=lambda sender, app_data: (
                         setattr(state, "overlay_opacity", float(app_data)),
+                        refresh_texture(state),
+                    ),
+                )
+                dpg.add_checkbox(
+                    label="Show Mask Color",
+                    tag="show_overlay_checkbox",
+                    default_value=state.show_mask_overlay,
+                    callback=lambda sender, app_data: (
+                        setattr(state, "show_mask_overlay", bool(app_data)),
                         refresh_texture(state),
                     ),
                 )
