@@ -37,6 +37,7 @@ class AppState:
     torch: Any = None
     np: Any = None
     Image: Any = None
+    ImageFilter: Any = None
     dpg: Any = None
     image_path: Path | None = None
     image: Any = None
@@ -54,6 +55,7 @@ class AppState:
     fit_w: int = CANVAS_W
     fit_h: int = CANVAS_H
     overlay_opacity: float = 0.45
+    edge_feather: float = 0.0
     threshold: float = 0.5
     mask_threshold: float = 0.5
     drag_start_xy: tuple[int, int] | None = None
@@ -94,7 +96,7 @@ def lazy_import_runtime(state: AppState) -> None:
     try:
         import numpy as np
         import torch
-        from PIL import Image
+        from PIL import Image, ImageFilter
     except ImportError as exc:
         fail(f"Missing dependency: {exc.name}. Install Pillow, numpy, and torch.")
 
@@ -102,6 +104,7 @@ def lazy_import_runtime(state: AppState) -> None:
     state.np = np
     state.torch = torch
     state.Image = Image
+    state.ImageFilter = ImageFilter
 
 
 def select_device(torch: Any, requested: str) -> str:
@@ -233,6 +236,27 @@ def fit_rect(image_w: int, image_h: int) -> tuple[int, int, int, int, float]:
     return fit_x, fit_y, fit_w, fit_h, scale
 
 
+def bilinear_resample(state: AppState) -> Any:
+    return getattr(getattr(state.Image, "Resampling", state.Image), "BILINEAR")
+
+
+def mask_alpha(
+    state: AppState,
+    mask: Any,
+    size: tuple[int, int] | None = None,
+    opacity: float = 1.0,
+) -> Any:
+    np = state.np
+    mask_img = state.Image.fromarray(np.asarray(mask, dtype=np.uint8) * 255, mode="L")
+    radius = max(0.0, float(state.edge_feather))
+    if radius > 0:
+        mask_img = mask_img.filter(state.ImageFilter.GaussianBlur(radius=radius))
+    if size is not None and mask_img.size != size:
+        mask_img = mask_img.resize(size, resample=bilinear_resample(state))
+    alpha = np.asarray(mask_img, dtype=np.float32) * max(0.0, min(1.0, opacity))
+    return np.clip(alpha, 0, 255).astype(np.uint8)
+
+
 def render_preview_canvas(state: AppState) -> Any:
     np = state.np
     if state.image is None:
@@ -257,25 +281,29 @@ def render_preview_canvas(state: AppState) -> Any:
         for inst in state.masks:
             if inst.selected:
                 visible_union |= np.asarray(inst.mask, dtype=bool)
-        visible_mask = state.Image.fromarray(visible_union.astype(np.uint8) * 255)
-        visible_mask = visible_mask.resize((fit_w, fit_h))
-        visible_mask_arr = np.asarray(visible_mask) > 127
-        rgb = rgb.copy()
-        rgb[~visible_mask_arr] = 0
+        visible_alpha = mask_alpha(state, visible_union, size=(fit_w, fit_h))
+        rgb = (
+            rgb.astype(np.float32) * (visible_alpha[..., None].astype(np.float32) / 255.0)
+        ).astype(np.uint8)
     canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, :3] = rgb
 
     if state.masks:
-        selected_overlay = np.zeros((state.image_h, state.image_w, 4), dtype=np.uint8)
-        alpha = int(max(0.0, min(1.0, state.overlay_opacity)) * 255)
+        selected_overlay = np.zeros((fit_h, fit_w, 4), dtype=np.uint8)
         for inst in state.masks:
             if not inst.selected:
                 continue
             mask = np.asarray(inst.mask, dtype=bool)
-            selected_overlay[mask, :3] = inst.color
-            selected_overlay[mask, 3] = alpha
+            alpha = mask_alpha(
+                state,
+                mask,
+                size=(fit_w, fit_h),
+                opacity=max(0.0, min(1.0, state.overlay_opacity)),
+            )
+            active = alpha > 0
+            selected_overlay[active, :3] = inst.color
+            selected_overlay[active, 3] = alpha[active]
 
-        overlay_img = state.Image.fromarray(selected_overlay, "RGBA").resize((fit_w, fit_h))
-        overlay = np.asarray(overlay_img, dtype=np.uint8)
+        overlay = selected_overlay
         alpha_f = overlay[..., 3:4].astype(np.float32) / 255.0
         dst = canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, :3].astype(np.float32)
         src = overlay[..., :3].astype(np.float32)
@@ -583,8 +611,11 @@ def load_saved_state(state: AppState, manifest_path_str: str) -> None:
     state.pending_new_mask = False
     state.query = str(data.get("query") or "")
     state.last_prompt_boxes = data.get("prompt_boxes_xyxy") or []
+    state.edge_feather = safe_float(data.get("preview_feather_px"), state.edge_feather)
     if state.dpg.does_item_exist("query_input"):
         state.dpg.set_value("query_input", state.query)
+    if state.dpg.does_item_exist("feather_slider"):
+        state.dpg.set_value("feather_slider", state.edge_feather)
     update_mask_table(state)
     refresh_texture(state)
 
@@ -758,6 +789,7 @@ def manifest(state: AppState, stem: str) -> dict[str, Any]:
         "query": state.query,
         "image_size": {"width": state.image_w, "height": state.image_h},
         "prompt_boxes_xyxy": state.last_prompt_boxes,
+        "preview_feather_px": state.edge_feather,
         "exports": {
             "id_png": f"{stem}_ids.png",
             "preview_png": f"{stem}_preview.png",
@@ -785,8 +817,10 @@ def color_preview_mask(state: AppState) -> Any:
     for inst in state.masks:
         if inst.selected:
             mask = np.asarray(inst.mask, dtype=bool)
-            preview[mask, :3] = inst.color
-            preview[mask, 3] = 255
+            alpha = mask_alpha(state, mask)
+            active = alpha > 0
+            preview[active, :3] = inst.color
+            preview[active, 3] = alpha[active]
     return preview
 
 
@@ -1122,6 +1156,17 @@ def build_ui(state: AppState, initial_state_path: str | None = None) -> None:
                     max_value=1.0,
                     callback=lambda sender, app_data: (
                         setattr(state, "overlay_opacity", float(app_data)),
+                        refresh_texture(state),
+                    ),
+                )
+                dpg.add_slider_float(
+                    label="Feather",
+                    tag="feather_slider",
+                    default_value=state.edge_feather,
+                    min_value=0.0,
+                    max_value=64.0,
+                    callback=lambda sender, app_data: (
+                        setattr(state, "edge_feather", float(app_data)),
                         refresh_texture(state),
                     ),
                 )
