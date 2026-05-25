@@ -258,11 +258,22 @@ def mask_alpha(
     return np.clip(alpha, 0, 255).astype(np.uint8)
 
 
-def render_preview_canvas(state: AppState) -> Any:
+def visible_mask_alpha(state: AppState, size: tuple[int, int]) -> Any | None:
+    if not state.masks:
+        return None
+    visible_union = state.np.zeros((state.image_h, state.image_w), dtype=bool)
+    for inst in state.masks:
+        if inst.selected:
+            visible_union |= state.np.asarray(inst.mask, dtype=bool)
+    return mask_alpha(state, visible_union, size=size)
+
+
+def render_preview_canvas(state: AppState, transparent_background: bool = False) -> Any:
     np = state.np
     if state.image is None:
         blank = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
-        blank[..., 3] = 255
+        if not transparent_background:
+            blank[..., 3] = 255
         return blank
 
     fit_x, fit_y, fit_w, fit_h, scale = fit_rect(state.image_w, state.image_h)
@@ -274,19 +285,24 @@ def render_preview_canvas(state: AppState) -> Any:
 
     base = state.image.resize((fit_w, fit_h))
     canvas = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
-    canvas[..., :3] = 28
-    canvas[..., 3] = 255
+    if not transparent_background:
+        canvas[..., :3] = 28
+        canvas[..., 3] = 255
     rgb = np.asarray(base.convert("RGB"), dtype=np.uint8)
+    image_alpha = np.full((fit_h, fit_w), 255, dtype=np.uint8)
     if state.masks:
-        visible_union = np.zeros((state.image_h, state.image_w), dtype=bool)
-        for inst in state.masks:
-            if inst.selected:
-                visible_union |= np.asarray(inst.mask, dtype=bool)
-        visible_alpha = mask_alpha(state, visible_union, size=(fit_w, fit_h))
+        visible_alpha = visible_mask_alpha(state, size=(fit_w, fit_h))
+        if visible_alpha is None:
+            visible_alpha = np.zeros((fit_h, fit_w), dtype=np.uint8)
         rgb = (
             rgb.astype(np.float32) * (visible_alpha[..., None].astype(np.float32) / 255.0)
         ).astype(np.uint8)
+        image_alpha = visible_alpha
     canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, :3] = rgb
+    if transparent_background:
+        canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, 3] = image_alpha
+    else:
+        canvas[fit_y : fit_y + fit_h, fit_x : fit_x + fit_w, 3] = 255
 
     if state.masks and state.show_mask_overlay:
         selected_overlay = np.zeros((fit_h, fit_w, 4), dtype=np.uint8)
@@ -997,7 +1013,7 @@ def export_current_preview(state: AppState, path: str) -> None:
     if output_path.suffix.lower() != ".png":
         output_path = output_path.with_suffix(".png")
     try:
-        canvas = render_preview_canvas(state)
+        canvas = render_preview_canvas(state, transparent_background=True)
         state.Image.fromarray(canvas, mode="RGBA").save(output_path)
     except Exception as exc:
         set_status(state, f"Preview export failed: {exc}")
